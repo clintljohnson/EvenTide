@@ -10,12 +10,14 @@ use eventide::{
     city_press, city_release, city_wheel, config_dir, coordinate_text, current_language,
     day_kelvin_from_drag, dialog_origin, dim_control_pair, dim_override_from_saved,
     dim_override_to_saved, dim_schedule_from_legacy, dimming_enabled, ensure_config_files,
-    filter_places, format_clock, gdi_index_from_device_name, identity_ramp, lens_alpha,
-    lens_enabled, level_from_saved_index, match_language, monitor_band, monitor_kelvin,
+    clamp_gamma_ramp, filter_places, format_clock, gdi_index_from_device_name, identity_ramp,
+    kelvin_to_submit, lens_alpha, lens_enabled, level_from_saved_index, match_language,
+    monitor_band, monitor_kelvin,
     monitor_path, monitors_to_json, nearest_slider_thumb, night_kelvin_from_drag, parse_clock,
     parse_coordinate, parse_monitor_file, parse_preset_file, place_display, place_menu_hit,
     place_tiles, preset_display, preset_label, preset_menu_names, preset_path, presets_to_json,
-    schedule, scheduled_ramp, scroll_city_wheel, select_coordinates, select_place, set_language,
+    ramps_close, schedule, scheduled_ramp, scroll_city_wheel, select_coordinates, select_place,
+    set_language, slider_preview_kelvin,
     settings_number, sky_label, slider_track_edges, status_line_with, step_wake_minute, thumb_x,
     tile_caption, tile_controls_are_labeled, tile_kelvin, tile_label, tile_zones, tr, tr_1,
     toggled_dim_override, zone_at, CityEffect, ColorControlSize, CustomPreset, DimMoment,
@@ -63,7 +65,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::GetTimeZoneInformation;
-use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
+use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
@@ -90,11 +92,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETNONCLIENTMETRICS,
     SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_NOREDRAW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    SW_SHOWNORMAL, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-    WM_SETTINGCHANGE, WM_TIMER,
+    WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSEXA, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
@@ -270,6 +273,18 @@ struct TimeDialog {
     draft: DimSchedule,
 }
 
+struct InstalledRamp {
+    kelvin: i32,
+    /// A newer temperature was written and the hardware stayed on `kelvin`.
+    stalled: bool,
+}
+
+enum RampInstall {
+    Latched,
+    Stalled,
+    Rejected,
+}
+
 struct App {
     hwnd: HWND,
     owner: HWND,
@@ -289,8 +304,10 @@ struct App {
     preset_warning: bool,
     monitor_warning: bool,
     dragging: bool,
+    /// Set once the held thumb's kelvin actually changes. A click alone does not preview.
+    slider_preview: bool,
     slider_thumb: SliderThumb,
-    last_ramps: Vec<(String, [[u16; 256]; 3])>,
+    last_ramps: Vec<(String, InstalledRamp)>,
     painted_minute: u32,
     painted_label: String,
     painted_kelvin: i32,
@@ -338,6 +355,7 @@ thread_local! {
         preset_warning: false,
         monitor_warning: false,
         dragging: false,
+        slider_preview: false,
         slider_thumb: SliderThumb::Day,
         last_ramps: Vec::new(),
         painted_minute: u32::MAX,
@@ -639,6 +657,17 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcA(hwnd, msg, wparam, lparam)
         }
+        WM_DISPLAYCHANGE => {
+            reapply_gamma();
+            DefWindowProcA(hwnd, msg, wparam, lparam)
+        }
+        WM_POWERBROADCAST => {
+            let event = wparam.0 as u32;
+            if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                reapply_gamma();
+            }
+            LRESULT(1)
+        }
         WM_CTLCOLOREDIT => paint_edit(HDC(wparam.0 as *mut core::ffi::c_void), ui().accent_text),
         WM_TIMER => {
             if wparam.0 == TIMER_RAISE {
@@ -861,13 +890,15 @@ fn on_click(hwnd: HWND, point: POINT) {
         APP.with(|app| {
             let mut app = app.borrow_mut();
             app.dragging = true;
+            app.slider_preview = false;
             app.slider_thumb = thumb;
         });
         unsafe {
             let _ = SetCapture(hwnd);
-            let _ = drag_slider(point);
-            apply_gamma();
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            if drag_slider(point) {
+                apply_gamma();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         }
         return;
     }
@@ -938,6 +969,7 @@ fn end_slider_drag(hwnd: HWND) {
         let mut app = app.borrow_mut();
         let was_dragging = app.dragging;
         app.dragging = false;
+        app.slider_preview = false;
         was_dragging
     });
     if !was_dragging {
@@ -958,7 +990,7 @@ fn drag_slider(point: POINT) -> bool {
         return false;
     }
     let track = slider_track();
-    APP.with(|app| {
+    let changed = APP.with(|app| {
         let mut app = app.borrow_mut();
         match thumb {
             SliderThumb::Day => {
@@ -982,7 +1014,11 @@ fn drag_slider(point: POINT) -> bool {
                 before != app.settings.night_kelvin
             }
         }
-    })
+    });
+    if changed {
+        APP.with(|app| app.borrow_mut().slider_preview = true);
+    }
+    changed
 }
 
 fn on_command(hwnd: HWND, id: u32) {
@@ -3268,7 +3304,11 @@ unsafe fn show_city_menu(owner: HWND) {
         if msg.message == WM_LBUTTONUP && !CITY_ARMED.with(|cell| cell.get()) {
             let _ = city_opening_release(city_index_at_cursor(popup));
             CITY_ARMED.with(|cell| cell.set(true));
-            APP.with(|app| app.borrow_mut().dragging = false);
+            APP.with(|app| {
+                let mut app = app.borrow_mut();
+                app.dragging = false;
+                app.slider_preview = false;
+            });
             set_city_hot(city_index_at_cursor(popup));
             continue;
         }
@@ -4199,7 +4239,7 @@ fn apply_gamma() -> bool {
     let planned = current_schedule();
     let (held, day, night, color) = APP.with(|app| {
         let app = app.borrow();
-        let held = if app.dragging {
+        let held = if app.dragging && app.slider_preview {
             Some(app.slider_thumb)
         } else {
             None
@@ -4229,46 +4269,88 @@ fn apply_gamma() -> bool {
             Some(number) => color.contains(number),
             None => matches!(color, MonitorSet::All),
         };
-        let ramp = scheduled_ramp(monitor_kelvin(on, sun_up, planned.kelvin, day, night, held));
-        let same = APP.with(|app| {
-            app.borrow()
-                .last_ramps
-                .iter()
-                .any(|(key, previous)| key.eq_ignore_ascii_case(&device) && *previous == ramp)
+        let desired = monitor_kelvin(on, sun_up, planned.kelvin, day, night, held);
+        let overriding = held
+            .and_then(|thumb| slider_preview_kelvin(sun_up, thumb, day, night))
+            .is_some();
+        let endpoint = tile_kelvin(
+            on,
+            sun_up,
+            if sun_up { day } else { night },
+            day,
+            night,
+        );
+        let target = if overriding { desired } else { endpoint };
+        let installed = APP.with(|app| {
+            app.borrow().last_ramps.iter().find_map(|(key, slot)| {
+                key.eq_ignore_ascii_case(&device).then_some((slot.kelvin, slot.stalled))
+            })
         });
-        if same {
+        let (latched, stalled) = match installed {
+            Some((kelvin, stalled)) => (Some(kelvin), stalled),
+            None => (None, false),
+        };
+        let submit = kelvin_to_submit(latched, desired, target, stalled);
+        if latched == Some(submit) {
             continue;
         }
-        if unsafe { set_device_ramp(&device, &ramp) } {
-            changed = true;
-            APP.with(|app| {
-                let mut app = app.borrow_mut();
-                if let Some(slot) = app
-                    .last_ramps
-                    .iter_mut()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(&device))
-                {
-                    slot.1 = ramp;
-                } else {
-                    app.last_ramps.push((device, ramp));
-                }
-            });
+        let ramp = clamp_gamma_ramp(scheduled_ramp(submit));
+        match unsafe { write_device_ramp(&device, &ramp) } {
+            RampInstall::Latched => {
+                changed = true;
+                remember_ramp(&device, submit, false);
+            }
+            RampInstall::Stalled => {
+                APP.with(|app| {
+                    if let Some(slot) = app
+                        .borrow_mut()
+                        .last_ramps
+                        .iter_mut()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(&device))
+                    {
+                        slot.1.stalled = true;
+                    }
+                });
+            }
+            RampInstall::Rejected => {}
         }
     }
     changed
+}
+
+fn remember_ramp(device: &str, kelvin: i32, stalled: bool) {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if let Some(slot) = app
+            .last_ramps
+            .iter_mut()
+            .find(|(key, _)| key.eq_ignore_ascii_case(device))
+        {
+            slot.1 = InstalledRamp { kelvin, stalled };
+        } else {
+            app.last_ramps
+                .push((device.to_string(), InstalledRamp { kelvin, stalled }));
+        }
+    });
+}
+
+fn reapply_gamma() {
+    APP.with(|app| app.borrow_mut().last_ramps.clear());
+    refresh_monitors_if_changed();
+    apply_gamma();
 }
 
 fn restore_identity_gamma() {
     let identity = identity_ramp();
     for device in unsafe { enum_attached_devices() } {
         unsafe {
-            let _ = set_device_ramp(&device, &identity);
+            let _ = write_device_ramp(&device, &identity);
         }
     }
     APP.with(|app| app.borrow_mut().last_ramps.clear());
 }
 
-unsafe fn set_device_ramp(device: &str, ramp: &[[u16; 256]; 3]) -> bool {
+unsafe fn write_device_ramp(device: &str, ramp: &[[u16; 256]; 3]) -> RampInstall {
     let wide = wide_z(device);
     let dc = CreateDCW(
         windows::core::w!("DISPLAY"),
@@ -4277,7 +4359,7 @@ unsafe fn set_device_ramp(device: &str, ramp: &[[u16; 256]; 3]) -> bool {
         None,
     );
     if dc.is_invalid() {
-        return false;
+        return RampInstall::Rejected;
     }
     let gamma = GAMMARAMP {
         Red: ramp[0],
@@ -4285,8 +4367,27 @@ unsafe fn set_device_ramp(device: &str, ramp: &[[u16; 256]; 3]) -> bool {
         Blue: ramp[2],
     };
     let ok = SetDeviceGammaRamp(dc, &gamma as *const GAMMARAMP as *const _).as_bool();
+    if !ok {
+        let _ = DeleteDC(dc);
+        return RampInstall::Rejected;
+    }
+    let mut back = GAMMARAMP {
+        Red: [0; 256],
+        Green: [0; 256],
+        Blue: [0; 256],
+    };
+    let read = GetDeviceGammaRamp(dc, &mut back as *mut GAMMARAMP as *mut _).as_bool();
     let _ = DeleteDC(dc);
-    ok
+    if !read {
+        // Some drivers cannot be read back. Trust the write so the timer does not spin.
+        return RampInstall::Latched;
+    }
+    let got = [back.Red, back.Green, back.Blue];
+    if ramps_close(&got, ramp) {
+        RampInstall::Latched
+    } else {
+        RampInstall::Stalled
+    }
 }
 
 unsafe fn enum_attached_devices() -> Vec<String> {

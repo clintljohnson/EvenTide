@@ -492,7 +492,7 @@ pub fn tile_kelvin(color_on: bool, sun_up: bool, active: i32, day: i32, night: i
 }
 
 /// Kelvin to show while the other half of the day is being dragged.
-/// `None` keeps the scheduled temperature.
+/// `None` keeps the scheduled temperature, including a fade in progress.
 pub fn slider_preview_kelvin(
     sun_up: bool,
     thumb: SliderThumb,
@@ -507,8 +507,10 @@ pub fn slider_preview_kelvin(
 }
 
 /// Kelvin for one monitor.
-/// A held slider is previewed on every monitor, so the color toggle is ignored until release.
-/// With no hold, color-on follows `active` (the fading schedule) and color-off uses the other half of the day.
+/// Holding the night thumb while the sun is up, or the day thumb while it is down, previews
+/// that setpoint on every monitor. Holding the thumb for the current half of the day keeps
+/// `active`, so a sunset fade is not replaced by the night setpoint. With no hold, color-on
+/// follows `active` and color-off uses the other half of the day.
 pub fn monitor_kelvin(
     color_on: bool,
     sun_up: bool,
@@ -518,10 +520,9 @@ pub fn monitor_kelvin(
     held: Option<SliderThumb>,
 ) -> i32 {
     if let Some(thumb) = held {
-        return match thumb {
-            SliderThumb::Day => day,
-            SliderThumb::Night => night,
-        };
+        if let Some(preview) = slider_preview_kelvin(sun_up, thumb, day, night) {
+            return preview;
+        }
     }
     tile_kelvin(color_on, sun_up, active, day, night)
 }
@@ -624,6 +625,53 @@ pub fn scheduled_ramp(kelvin: i32) -> [[u16; 256]; 3] {
         gamma_channel(rgb[1]),
         gamma_channel(rgb[2]),
     ]
+}
+
+/// `SetDeviceGammaRamp` drops a sample farther than this from `i * 257` and still returns success.
+const GAMMA_IDENTITY_LIMIT: i32 = 32768;
+/// Readback within this many counts still counts as the ramp we wrote.
+pub const RAMP_READBACK_TOLERANCE: u16 = 512;
+/// After a fade write that does not stick, wait until the schedule has moved this far before trying again.
+pub const LATCH_KELVIN: i32 = 100;
+
+/// Pull every sample to within `GAMMA_IDENTITY_LIMIT` of the identity ramp.
+pub fn clamp_gamma_ramp(mut ramp: [[u16; 256]; 3]) -> [[u16; 256]; 3] {
+    for channel in &mut ramp {
+        for (index, sample) in channel.iter_mut().enumerate() {
+            let identity = index as i32 * 257;
+            let lo = (identity - GAMMA_IDENTITY_LIMIT).max(0);
+            let hi = (identity + GAMMA_IDENTITY_LIMIT).min(65535);
+            *sample = (*sample as i32).clamp(lo, hi) as u16;
+        }
+    }
+    ramp
+}
+
+pub fn ramps_close(left: &[[u16; 256]; 3], right: &[[u16; 256]; 3]) -> bool {
+    left.iter().zip(right.iter()).all(|(a, b)| {
+        a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.abs_diff(*y) <= RAMP_READBACK_TOLERANCE)
+    })
+}
+
+/// Kelvin to send to the display.
+/// `stalled` means the hardware is still showing `latched` after a newer write.
+/// Small steps then wait until `desired` is `LATCH_KELVIN` away, so a driver that
+/// ignores tiny updates still walks the two-minute fade in chunks it will accept.
+/// The endpoint (`desired == target`) is always submitted.
+pub fn kelvin_to_submit(latched: Option<i32>, desired: i32, target: i32, stalled: bool) -> i32 {
+    let Some(latched) = latched else {
+        return desired;
+    };
+    if !stalled || desired == target || latched == desired {
+        return desired;
+    }
+    if (desired - latched).abs() < LATCH_KELVIN {
+        latched
+    } else {
+        desired
+    }
 }
 
 pub fn identity_ramp() -> [[u16; 256]; 3] {
@@ -2235,9 +2283,17 @@ pub fn scroll_city_wheel(
     (scroll + steps).clamp(0, max_scroll)
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(dead_code)]
+    fn ramp_within_identity_limit(ramp: &[[u16; 256]; 3]) -> bool {
+        ramp.iter().all(|channel| {
+            channel.iter().enumerate().all(|(index, sample)| {
+                (*sample as i32 - index as i32 * 257).abs() <= 32768
+            })
+        })
+    }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> ScreenRect {
         ScreenRect {
@@ -2746,7 +2802,7 @@ mod tests {
             4100,
             Some(SliderThumb::Night),
         );
-        assert!(hold_night.iter().all(|plan| plan.ramp == night));
+        assert_eq!(hold_night, plans);
         assert_eq!(monitor_kelvin(false, true, 4750, 4750, 4100, None), 4100);
         assert_eq!(monitor_kelvin(true, true, 4750, 4750, 4100, None), 4750);
         assert_eq!(
@@ -2755,7 +2811,15 @@ mod tests {
         );
         assert_eq!(
             monitor_kelvin(false, true, 4750, 4750, 4100, Some(SliderThumb::Day)),
-            4750
+            4100
+        );
+        assert_eq!(
+            monitor_kelvin(true, true, 6200, 6500, 3400, Some(SliderThumb::Night)),
+            3400
+        );
+        assert_eq!(
+            monitor_kelvin(true, false, 5000, 6500, 3400, Some(SliderThumb::Night)),
+            5000
         );
         let dim = MonitorSet::Only(vec![2, 3, 4, 5, 6]);
         let lenses = plan_dim_lenses(&[1, 2, 3, 4, 5, 6], &dim, level_from_saved_index(3));
@@ -2851,6 +2915,20 @@ mod tests {
         assert_eq!(tile_kelvin(false, false, 4350, 5200, 4350), 5200);
         assert_eq!(tile_kelvin(true, true, 5200, 5200, 3400), 5200);
         assert_eq!(tile_kelvin(false, true, 5200, 5200, 3400), 3400);
+        assert_eq!(kelvin_to_submit(None, 6475, 3400, true), 6475);
+        assert_eq!(kelvin_to_submit(Some(6500), 6475, 3400, false), 6475);
+        assert_eq!(kelvin_to_submit(Some(6500), 6475, 3400, true), 6500);
+        assert_eq!(kelvin_to_submit(Some(6500), 6400, 3400, true), 6400);
+        assert_eq!(kelvin_to_submit(Some(6500), 3400, 3400, true), 3400);
+        assert_eq!(kelvin_to_submit(Some(3400), 3450, 6500, true), 3400);
+        assert_eq!(kelvin_to_submit(Some(3400), 3500, 6500, true), 3500);
+        let warm = scheduled_ramp(1900);
+        let legal = clamp_gamma_ramp(warm);
+        assert_ne!(legal, warm);
+        assert!(ramp_within_identity_limit(&legal));
+        assert_eq!(clamp_gamma_ramp(scheduled_ramp(3400)), scheduled_ramp(3400));
+        assert_eq!(clamp_gamma_ramp(scheduled_ramp(6500)), scheduled_ramp(6500));
+        assert!(ramps_close(&scheduled_ramp(3400), &scheduled_ramp(3400)));
     }
 
     #[test]
