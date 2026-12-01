@@ -631,8 +631,10 @@ pub fn scheduled_ramp(kelvin: i32) -> [[u16; 256]; 3] {
 const GAMMA_IDENTITY_LIMIT: i32 = 32768;
 /// Readback within this many counts still counts as the ramp we wrote.
 pub const RAMP_READBACK_TOLERANCE: u16 = 512;
-/// After a fade write that does not stick, wait until the schedule has moved this far before trying again.
-pub const LATCH_KELVIN: i32 = 100;
+/// Smallest temperature step submitted while a fade is moving.
+/// One slider detent. Smaller edits are held until the schedule has moved this far,
+/// because a driver can echo them back and still leave the panel on the old ramp.
+pub const LATCH_KELVIN: i32 = 50;
 
 /// Pull every sample to within `GAMMA_IDENTITY_LIMIT` of the identity ramp.
 pub fn clamp_gamma_ramp(mut ramp: [[u16; 256]; 3]) -> [[u16; 256]; 3] {
@@ -656,15 +658,17 @@ pub fn ramps_close(left: &[[u16; 256]; 3], right: &[[u16; 256]; 3]) -> bool {
 }
 
 /// Kelvin to send to the display.
-/// `stalled` means the hardware is still showing `latched` after a newer write.
-/// Small steps then wait until `desired` is `LATCH_KELVIN` away, so a driver that
-/// ignores tiny updates still walks the two-minute fade in chunks it will accept.
-/// The endpoint (`desired == target`) is always submitted.
-pub fn kelvin_to_submit(latched: Option<i32>, desired: i32, target: i32, stalled: bool) -> i32 {
+/// `retry` means the last write of a newer temperature was not confirmed, so `desired`
+/// goes out again even when it is a small step.
+/// While a fade is between endpoints, steps smaller than `LATCH_KELVIN` stay on the
+/// latched value. The endpoint (`desired == target`) is always submitted: that is the
+/// night temperature after sunset and the day temperature after sunrise, including
+/// when a poll never saw the crossing second.
+pub fn kelvin_to_submit(latched: Option<i32>, desired: i32, target: i32, retry: bool) -> i32 {
     let Some(latched) = latched else {
         return desired;
     };
-    if !stalled || desired == target || latched == desired {
+    if retry || desired == target || latched == desired {
         return desired;
     }
     if (desired - latched).abs() < LATCH_KELVIN {
@@ -672,6 +676,40 @@ pub fn kelvin_to_submit(latched: Option<i32>, desired: i32, target: i32, stalled
     } else {
         desired
     }
+}
+
+/// The endpoint is only one small step from the last submitted temperature.
+/// A driver that ignores that step needs a neighboring ramp first.
+pub fn endpoint_nudge(latched: Option<i32>, desired: i32, target: i32) -> bool {
+    match latched {
+        Some(latched) if desired == target && latched != desired => {
+            (desired - latched).abs() < LATCH_KELVIN
+        }
+        _ => false,
+    }
+}
+
+/// A temperature one detent away from `target`, and not `avoid` when another detent exists.
+/// Used to push a ramp the driver already has cached and did not apply to the panel.
+pub fn decoy_kelvin(target: i32, avoid: Option<i32>) -> i32 {
+    let step = LATCH_KELVIN;
+    for candidate in [target - step, target + step] {
+        if !(color::SLIDER_MIN_KELVIN..=color::SLIDER_MAX_KELVIN).contains(&candidate) {
+            continue;
+        }
+        if avoid == Some(candidate) {
+            continue;
+        }
+        return candidate;
+    }
+    for candidate in [target - step, target + step] {
+        if (color::SLIDER_MIN_KELVIN..=color::SLIDER_MAX_KELVIN).contains(&candidate)
+            && candidate != target
+        {
+            return candidate;
+        }
+    }
+    target
 }
 
 pub fn identity_ramp() -> [[u16; 256]; 3] {
@@ -2916,12 +2954,21 @@ mod tests {
         assert_eq!(tile_kelvin(true, true, 5200, 5200, 3400), 5200);
         assert_eq!(tile_kelvin(false, true, 5200, 5200, 3400), 3400);
         assert_eq!(kelvin_to_submit(None, 6475, 3400, true), 6475);
-        assert_eq!(kelvin_to_submit(Some(6500), 6475, 3400, false), 6475);
-        assert_eq!(kelvin_to_submit(Some(6500), 6475, 3400, true), 6500);
-        assert_eq!(kelvin_to_submit(Some(6500), 6400, 3400, true), 6400);
-        assert_eq!(kelvin_to_submit(Some(6500), 3400, 3400, true), 3400);
-        assert_eq!(kelvin_to_submit(Some(3400), 3450, 6500, true), 3400);
-        assert_eq!(kelvin_to_submit(Some(3400), 3500, 6500, true), 3500);
+        assert_eq!(kelvin_to_submit(Some(6500), 6475, 3400, false), 6500);
+        assert_eq!(kelvin_to_submit(Some(6500), 6475, 3400, true), 6475);
+        assert_eq!(kelvin_to_submit(Some(6500), 6450, 3400, false), 6450);
+        assert_eq!(kelvin_to_submit(Some(6500), 3400, 3400, false), 3400);
+        assert_eq!(kelvin_to_submit(Some(3400), 3450, 6500, false), 3450);
+        assert_eq!(kelvin_to_submit(Some(3400), 3450, 3450, false), 3450);
+        assert!(endpoint_nudge(Some(3440), 3400, 3400));
+        assert!(!endpoint_nudge(Some(3450), 3400, 3400));
+        assert!(!endpoint_nudge(Some(6500), 3400, 3400));
+        assert!(!endpoint_nudge(Some(3400), 3400, 3400));
+        assert_eq!(decoy_kelvin(3400, None), 3350);
+        assert_eq!(decoy_kelvin(3400, Some(3400)), 3350);
+        assert_eq!(decoy_kelvin(3400, Some(3350)), 3450);
+        assert_eq!(decoy_kelvin(1200, Some(1200)), 1250);
+        assert_eq!(decoy_kelvin(6500, Some(6500)), 6450);
         let warm = scheduled_ramp(1900);
         let legal = clamp_gamma_ramp(warm);
         assert_ne!(legal, warm);

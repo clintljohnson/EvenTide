@@ -368,6 +368,9 @@ pub struct Schedule {
 /// Day color while the sun is up, night color after it has set.
 /// Each horizon crossing spends `COLOR_FADE_SECONDS` blending from the previous
 /// temperature to the new one. The sign of the altitude still chooses the target.
+/// This is not an equality test against the sunset clock. A poll that jumps over
+/// the crossing second, or lands after the two-minute blend, still resolves to
+/// the temperature for the current moment.
 /// The bedtime color and the "Getting sleepy?" mode are stored and documented;
 /// the clock predicate that selects them was not reduced.
 pub fn schedule(local: UtcTime, settings: Settings, utc_offset_minutes: i32) -> Schedule {
@@ -444,6 +447,9 @@ fn blend_kelvin(from: i32, to: i32, seconds_since: i32) -> i32 {
 
 /// Whole seconds since the altitude sign flipped. Outside the two-minute window this
 /// returns `COLOR_FADE_SECONDS`, which selects the target temperature with no blend.
+/// The minute probe only decides whether a second-by-second search is worth doing.
+/// It is not the fade itself: once the same-second sample two minutes back is already
+/// on this side of the horizon, the blend is over even if no poll saw the crossing.
 fn seconds_since_horizon(
     local: UtcTime,
     settings: Settings,
@@ -854,5 +860,79 @@ mod tests {
             schedule(sunrise.add_seconds(120), settings, offset).kelvin,
             6500
         );
+    }
+
+    /// A one-second timer can sleep through the crossing. The temperature has to
+    /// follow the clock that is current when the next poll runs.
+    #[test]
+    fn skipped_poll_still_reaches_the_scheduled_temperature() {
+        let settings = settings(3240, -9000, 6500, 3400, 1900, 585);
+        let offset = -5 * 60;
+        let noon = UtcTime {
+            year: 2026,
+            month: 10,
+            day: 24,
+            hour: 12,
+            minute: 0,
+            second: 0,
+        };
+        let sunset = crossing_after(noon, settings, offset, false);
+        assert_horizon_follows_the_clock(sunset, settings, offset, 6500, 3400);
+
+        let midnight = UtcTime { hour: 0, minute: 0, ..noon };
+        let sunrise = crossing_after(midnight, settings, offset, true);
+        assert_horizon_follows_the_clock(sunrise, settings, offset, 3400, 6500);
+    }
+
+    fn assert_horizon_follows_the_clock(
+        crossing: UtcTime,
+        settings: Settings,
+        offset: i32,
+        from: i32,
+        to: i32,
+    ) {
+        assert_eq!(schedule(crossing.add_seconds(-1), settings, offset).kelvin, from);
+        let mut previous = from;
+        for elapsed in 0..COLOR_FADE_SECONDS {
+            let kelvin = schedule(crossing.add_seconds(elapsed), settings, offset).kelvin;
+            assert_eq!(
+                kelvin,
+                blend_kelvin(from, to, elapsed + 1),
+                "fade second {elapsed}"
+            );
+            if to >= from {
+                assert!(kelvin >= previous);
+            } else {
+                assert!(kelvin <= previous);
+            }
+            previous = kelvin;
+        }
+        assert_eq!(
+            schedule(crossing.add_seconds(COLOR_FADE_SECONDS), settings, offset).kelvin,
+            to
+        );
+        // 45s past the crossing: the exact second was never sampled.
+        assert_eq!(
+            schedule(crossing.add_seconds(45), settings, offset).kelvin,
+            blend_kelvin(from, to, 46)
+        );
+        // Five minutes past it: the blend window was never sampled either.
+        assert_eq!(
+            schedule(crossing.add_seconds(5 * 60), settings, offset).kelvin,
+            to
+        );
+        let mut coarse = Vec::new();
+        for step in -1..8 {
+            coarse.push(schedule(crossing.add_seconds(step * 30), settings, offset).kelvin);
+        }
+        assert_eq!(coarse[0], from);
+        assert_eq!(*coarse.last().unwrap(), to);
+        for pair in coarse.windows(2) {
+            if to >= from {
+                assert!(pair[1] >= pair[0]);
+            } else {
+                assert!(pair[1] <= pair[0]);
+            }
+        }
     }
 }

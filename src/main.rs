@@ -4,14 +4,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
+use std::time::{Duration, Instant};
 
 use eventide::{
     brightness_label, canonical_city, city_escape, city_menu_origin, city_opening_release,
     city_press, city_release, city_wheel, config_dir, coordinate_text, current_language,
     day_kelvin_from_drag, dialog_origin, dim_control_pair, dim_override_from_saved,
     dim_override_to_saved, dim_schedule_from_legacy, dimming_enabled, ensure_config_files,
-    clamp_gamma_ramp, filter_places, format_clock, gdi_index_from_device_name, identity_ramp,
-    kelvin_to_submit, lens_alpha, lens_enabled, level_from_saved_index, match_language,
+    clamp_gamma_ramp, decoy_kelvin, endpoint_nudge, filter_places, format_clock,
+    gdi_index_from_device_name, identity_ramp, kelvin_to_submit, lens_alpha, lens_enabled,
+    level_from_saved_index, match_language,
     monitor_band, monitor_kelvin,
     monitor_path, monitors_to_json, nearest_slider_thumb, night_kelvin_from_drag, parse_clock,
     parse_coordinate, parse_monitor_file, parse_preset_file, place_display, place_menu_hit,
@@ -36,7 +38,7 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{
-    COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WIN32_ERROR, WPARAM,
+    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Globalization::{
     GetTimeFormatEx, GetUserDefaultUILanguage, LCIDToLocaleName, TIME_NOSECONDS,
@@ -58,10 +60,17 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Console::AllocConsole;
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+    POWERBROADCAST_SETTING,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExA, RegOpenKeyExA, RegQueryValueExA, RegSetValueExA, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::GetTimeZoneInformation;
@@ -92,12 +101,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETNONCLIENTMETRICS,
     SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_NOREDRAW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, WM_ACTIVATE,
+    SW_SHOWNORMAL, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, DEVICE_NOTIFY_WINDOW_HANDLE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-    WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER,
+    WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WTS_SESSION_UNLOCK,
     WNDCLASSEXA, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
@@ -207,6 +217,11 @@ const CLASS_ABOUT: &str = "EvenTideAbout";
 const TRAY_MSG: u32 = 0x405;
 const TIMER_PAINT: usize = 1;
 const TIMER_RAISE: usize = 2;
+/// `GUID_CONSOLE_DISPLAY_STATE`. Data `1` is the panel on.
+const CONSOLE_DISPLAY_STATE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
+/// How long after unlock, resume, or the panel coming on we keep rewriting the ramp.
+const GAMMA_REASSERT_SECS: u64 = 20;
 const CMD_EXIT: u32 = 3;
 const CMD_DIM: u32 = 4;
 const CMD_DEFAULT: u32 = 5;
@@ -308,6 +323,15 @@ struct App {
     slider_preview: bool,
     slider_thumb: SliderThumb,
     last_ramps: Vec<(String, InstalledRamp)>,
+    /// Times at which a cached ramp is nudged and written again.
+    gamma_bust_at: Vec<Instant>,
+    gamma_reassert_until: Option<Instant>,
+    /// Previous one-second tick. A gap means the clock moved while this thread did not.
+    gamma_tick: Option<Instant>,
+    /// Last `GUID_CONSOLE_DISPLAY_STATE` value. `1` is on.
+    display_power: Option<u32>,
+    session_notify: bool,
+    power_notify: HPOWERNOTIFY,
     painted_minute: u32,
     painted_label: String,
     painted_kelvin: i32,
@@ -358,6 +382,12 @@ thread_local! {
         slider_preview: false,
         slider_thumb: SliderThumb::Day,
         last_ramps: Vec::new(),
+        gamma_bust_at: Vec::new(),
+        gamma_reassert_until: None,
+        gamma_tick: None,
+        display_power: None,
+        session_notify: false,
+        power_notify: HPOWERNOTIFY::default(),
         painted_minute: u32::MAX,
         painted_label: String::new(),
         painted_kelvin: -1,
@@ -639,6 +669,16 @@ unsafe extern "system" fn wnd_proc(
             add_tray(hwnd);
             let _ = SetTimer(Some(hwnd), TIMER_PAINT, 1000, None);
             let _ = SetTimer(Some(hwnd), TIMER_RAISE, 100, None);
+            if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok() {
+                APP.with(|app| app.borrow_mut().session_notify = true);
+            }
+            if let Ok(notify) = RegisterPowerSettingNotification(
+                HANDLE(hwnd.0),
+                &CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            ) {
+                APP.with(|app| app.borrow_mut().power_notify = notify);
+            }
             APP.with(|app| {
                 let mut app = app.borrow_mut();
                 app.font_header = make_font(-20, 400);
@@ -658,13 +698,21 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcA(hwnd, msg, wparam, lparam)
         }
         WM_DISPLAYCHANGE => {
-            reapply_gamma();
+            request_gamma_reassert();
             DefWindowProcA(hwnd, msg, wparam, lparam)
+        }
+        WM_WTSSESSION_CHANGE => {
+            if wparam.0 as u32 == WTS_SESSION_UNLOCK {
+                request_gamma_reassert();
+            }
+            LRESULT(0)
         }
         WM_POWERBROADCAST => {
             let event = wparam.0 as u32;
             if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
-                reapply_gamma();
+                request_gamma_reassert();
+            } else if event == PBT_POWERSETTINGCHANGE {
+                note_console_display(lparam);
             }
             LRESULT(1)
         }
@@ -673,6 +721,9 @@ unsafe extern "system" fn wnd_proc(
             if wparam.0 == TIMER_RAISE {
                 raise_lenses();
             } else if wparam.0 == TIMER_PAINT {
+                if gamma_tick_was_late() {
+                    request_gamma_reassert();
+                }
                 let was_sun = APP.with(|app| app.borrow().last_sun_up);
                 poll_dim_clock();
                 let planned = current_schedule();
@@ -797,6 +848,16 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let (session_notify, power_notify) = APP.with(|app| {
+                let app = app.borrow();
+                (app.session_notify, app.power_notify)
+            });
+            if session_notify {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+            }
+            if !power_notify.is_invalid() {
+                let _ = UnregisterPowerSettingNotification(power_notify);
+            }
             let about = APP.with(|app| app.borrow().about_hwnd);
             if !about.0.is_null() && IsWindow(Some(about)).as_bool() {
                 let _ = DestroyWindow(about);
@@ -4235,7 +4296,90 @@ unsafe extern "system" fn lens_proc(
     DefWindowProcA(hwnd, msg, wparam, lparam)
 }
 
+fn note_console_display(lparam: LPARAM) {
+    if lparam.0 == 0 {
+        return;
+    }
+    let state = unsafe {
+        let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+        if setting.PowerSetting != CONSOLE_DISPLAY_STATE || setting.DataLength < 4 {
+            return;
+        }
+        let mut bytes = [0u8; 4];
+        std::ptr::copy_nonoverlapping(setting.Data.as_ptr(), bytes.as_mut_ptr(), 4);
+        u32::from_ne_bytes(bytes)
+    };
+    let became_on = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let was = app.display_power;
+        app.display_power = Some(state);
+        state == 1 && was != Some(1)
+    });
+    if became_on {
+        request_gamma_reassert();
+    }
+}
+
+/// The panel can drop a ramp that this process already counts as installed:
+/// the screen was locked, asleep, or off while the sunset blend ran, and
+/// `GetDeviceGammaRamp` echoes the last submission. Unlock and display-on
+/// then show the old temperature until some other kelvin is submitted, which
+/// is what a nudge of the Night slider does. Rewrite on a short schedule,
+/// with one neighboring ramp first so a cached submission cannot be ignored.
+fn request_gamma_reassert() {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        app.last_ramps.clear();
+        let now = Instant::now();
+        app.gamma_reassert_until = Some(now + Duration::from_secs(GAMMA_REASSERT_SECS));
+        app.gamma_bust_at = [0, 2, 8]
+            .into_iter()
+            .map(|secs| now + Duration::from_secs(secs))
+            .collect();
+    });
+    apply_gamma();
+}
+
+fn gamma_tick_was_late() -> bool {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let now = Instant::now();
+        let late = app
+            .gamma_tick
+            .is_some_and(|tick| now.saturating_duration_since(tick) > Duration::from_secs(5));
+        app.gamma_tick = Some(now);
+        late
+    })
+}
+
+fn take_due_gamma_bust() -> bool {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let due = app
+            .gamma_bust_at
+            .first()
+            .is_some_and(|when| Instant::now() >= *when);
+        if due {
+            app.gamma_bust_at.remove(0);
+        }
+        due
+    })
+}
+
+fn retry_gamma_bust() {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if app
+            .gamma_reassert_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            app.gamma_bust_at.insert(0, Instant::now());
+        }
+    });
+}
+
 fn apply_gamma() -> bool {
+    let bust = take_due_gamma_bust();
     let planned = current_schedule();
     let (held, day, night, color) = APP.with(|app| {
         let app = app.borrow();
@@ -4252,6 +4396,7 @@ fn apply_gamma() -> bool {
         )
     });
     let sun_up = planned.status == SunStatus::Up;
+    let mut bust_failed = false;
     let monitors = APP.with(|app| {
         app.borrow()
             .monitors
@@ -4290,9 +4435,18 @@ fn apply_gamma() -> bool {
             Some((kelvin, stalled)) => (Some(kelvin), stalled),
             None => (None, false),
         };
-        let submit = kelvin_to_submit(latched, desired, target, stalled);
-        if latched == Some(submit) {
+        let submit = if bust {
+            desired
+        } else {
+            kelvin_to_submit(latched, desired, target, stalled)
+        };
+        let nudge = bust || endpoint_nudge(latched, desired, target);
+        if !nudge && latched == Some(submit) {
             continue;
+        }
+        if nudge {
+            let decoy = clamp_gamma_ramp(scheduled_ramp(decoy_kelvin(submit, latched)));
+            let _ = unsafe { write_device_ramp(&device, &decoy) };
         }
         let ramp = clamp_gamma_ramp(scheduled_ramp(submit));
         match unsafe { write_device_ramp(&device, &ramp) } {
@@ -4301,6 +4455,9 @@ fn apply_gamma() -> bool {
                 remember_ramp(&device, submit, false);
             }
             RampInstall::Stalled => {
+                if bust {
+                    bust_failed = true;
+                }
                 APP.with(|app| {
                     if let Some(slot) = app
                         .borrow_mut()
@@ -4312,8 +4469,15 @@ fn apply_gamma() -> bool {
                     }
                 });
             }
-            RampInstall::Rejected => {}
+            RampInstall::Rejected => {
+                if bust {
+                    bust_failed = true;
+                }
+            }
         }
+    }
+    if bust && bust_failed {
+        retry_gamma_bust();
     }
     changed
 }
@@ -4332,12 +4496,6 @@ fn remember_ramp(device: &str, kelvin: i32, stalled: bool) {
                 .push((device.to_string(), InstalledRamp { kelvin, stalled }));
         }
     });
-}
-
-fn reapply_gamma() {
-    APP.with(|app| app.borrow_mut().last_ramps.clear());
-    refresh_monitors_if_changed();
-    apply_gamma();
 }
 
 fn restore_identity_gamma() {
